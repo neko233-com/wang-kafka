@@ -121,3 +121,27 @@ fn kafka_real_server_produce_fetch() {
     if(!(found)){ Panic("kafka check: 109"); }
     Net.Close(h);
 }
+
+@Test
+fn kafka_client_round_trip() {
+    let topic = "wang-it-topic";
+    let client = kafka.Connect("127.0.0.1", Port(), "wang-client");
+    let v = client.ApiVersions();
+    Assert(v.Ok);
+    var produced = new kafka.ProduceResult { Ok: false, ErrorCode: -99, BaseOffset: -1, Error: "" };
+    var attempt: int64 = 0;
+    while (attempt < 20 && !produced.Ok) {
+        let _ = client.Metadata([topic]);
+        produced = client.Produce(topic, 0, 1700000000000, "wang-client-value-王");
+        attempt += 1;
+    }
+    if (!produced.Ok) { Panic("client produce: err=" + ToString(produced.ErrorCode) + " " + produced.Error); }
+    var found: bool = false;
+    var fetch_try: int64 = 0;
+    while (fetch_try < 20 && !found) {
+        found = client.Fetch(topic, 0, produced.BaseOffset, "wang-client-value-王").HasValue;
+        fetch_try += 1;
+    }
+    Assert(found);
+    client.Close();
+}

@@ -183,3 +183,127 @@ pub fn DecodeResponseHeader(frame_hex: string) -> ResponseHeader {
     let body: string = frame_hex.Substr(16, frame_hex.Len() - 16);
     return new ResponseHeader { Ok: true, CorrelationId: corr, FirstErrorCode: err_code, BodyHex: body, Error: "" };
 }
+
+fn RecvExactHex(h: int64, n: int64) -> string {
+    var out: string = "";
+    while (out.Len() < n * 2) {
+        let part: string = Net.TcpRecvHex(h, (n - out.Len() / 2) as int32);
+        if (part == "") { break; }
+        out += part;
+    }
+    return out;
+}
+
+pub class ProduceResult {
+    Ok: bool;
+    ErrorCode: int64;
+    BaseOffset: int64;
+    Error: string;
+}
+
+pub class FetchResult {
+    Ok: bool;
+    ErrorCode: int64;
+    BodyHex: string;
+    HasValue: bool;
+    Error: string;
+}
+
+/// Persistent Kafka wire client for ApiVersions/Metadata/Produce/Fetch v0-v4
+/// (classic PLAINTEXT listener). SASL/TLS and consumer groups are out of scope.
+pub class KafkaClient {
+    handle: int64;
+    host: string;
+    port: int64;
+    client_id: string;
+    corr: int64;
+    connected: bool;
+
+    pub fn Connect(host: string, port: int64, client_id: string) -> KafkaClient {
+        let h: int64 = Net.TcpConnect(host + ":" + ToString(port));
+        if (h < 0) { Panic("kafka: connect failed"); }
+        Net.SetTimeout(h, 5000);
+        return new KafkaClient { handle: h, host: host, port: port, client_id: client_id, corr: 0, connected: true };
+    }
+
+    fn NextCorr() -> int64 {
+        self.corr += 1;
+        return self.corr;
+    }
+
+    fn Call(req_hex: string) -> ResponseHeader {
+        Net.TcpSendHex(self.handle, req_hex);
+        let size_hex: string = RecvExactHex(self.handle, 4);
+        if (size_hex.Len() < 8) {
+            return new ResponseHeader { Ok: false, CorrelationId: 0, FirstErrorCode: 0, BodyHex: "", Error: "connection_closed" };
+        }
+        let size: int64 = ReadBE(size_hex, 0, 4);
+        if (size < 4) {
+            return new ResponseHeader { Ok: false, CorrelationId: 0, FirstErrorCode: 0, BodyHex: "", Error: "bad_frame_size" };
+        }
+        let body: string = RecvExactHex(self.handle, size);
+        if (body.Len() != size * 2) {
+            return new ResponseHeader { Ok: false, CorrelationId: 0, FirstErrorCode: 0, BodyHex: "", Error: "truncated_frame" };
+        }
+        return DecodeResponseHeader(size_hex + body);
+    }
+
+    pub fn ApiVersions() -> ResponseHeader {
+        return self.Call(ApiVersionsRequest(self.NextCorr(), self.client_id));
+    }
+
+    pub fn Metadata(topics: List<string>) -> ResponseHeader {
+        return self.Call(MetadataRequest(self.NextCorr(), self.client_id, topics));
+    }
+
+    pub fn Produce(topic: string, partition: int64, timestamp_ms: int64, value: string) -> ProduceResult {
+        let reply: ResponseHeader = self.Call(ProduceRequest(self.NextCorr(), self.client_id, topic, partition, timestamp_ms, value));
+        if (!reply.Ok) {
+            return new ProduceResult { Ok: false, ErrorCode: -1, BaseOffset: -1, Error: reply.Error };
+        }
+        let body: string = reply.BodyHex;
+        if (body.Len() < 12) {
+            return new ProduceResult { Ok: false, ErrorCode: -1, BaseOffset: -1, Error: "short_produce_response" };
+        }
+        let topic_count: int64 = ReadBE(body, 0, 4);
+        if (topic_count < 1) {
+            return new ProduceResult { Ok: false, ErrorCode: reply.FirstErrorCode, BaseOffset: -1, Error: "empty_produce_response" };
+        }
+        var pos: int64 = 8;
+        let name_len: int64 = ReadBE(body, pos, 2);
+        pos += 4 + name_len * 2;
+        if (pos + 20 > body.Len()) {
+            return new ProduceResult { Ok: false, ErrorCode: -1, BaseOffset: -1, Error: "short_produce_response" };
+        }
+        let part_count: int64 = ReadBE(body, pos, 4);
+        pos += 8;
+        if (part_count < 1) {
+            return new ProduceResult { Ok: false, ErrorCode: reply.FirstErrorCode, BaseOffset: -1, Error: "no_partition_response" };
+        }
+        let err_code: int64 = ReadBE(body, pos + 8, 2);
+        let base_offset: int64 = ReadBE(body, pos + 12, 8);
+        return new ProduceResult { Ok: err_code == 0, ErrorCode: err_code, BaseOffset: base_offset, Error: "" };
+    }
+
+    pub fn Fetch(topic: string, partition: int64, offset: int64, expect_value: string) -> FetchResult {
+        let reply: ResponseHeader = self.Call(FetchRequest(self.NextCorr(), self.client_id, topic, partition, offset));
+        if (!reply.Ok) {
+            return new FetchResult { Ok: false, ErrorCode: -1, BodyHex: "", HasValue: false, Error: reply.Error };
+        }
+        var has: bool = false;
+        if (expect_value != "") { has = reply.BodyHex.Contains(Crypto.HexEncode(expect_value)); }
+        return new FetchResult { Ok: true, ErrorCode: reply.FirstErrorCode, BodyHex: reply.BodyHex, HasValue: has, Error: "" };
+    }
+
+    pub fn Close() -> void {
+        if (self.connected) {
+            Net.Close(self.handle);
+            self.connected = false;
+        }
+    }
+}
+
+pub fn Connect(host: string, port: int64, client_id: string) -> KafkaClient {
+    let c: KafkaClient = new KafkaClient { handle: 0, host: host, port: port, client_id: client_id, corr: 0, connected: false };
+    return c.Connect(host, port, client_id);
+}
