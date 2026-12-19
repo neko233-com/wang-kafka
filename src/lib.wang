@@ -117,7 +117,8 @@ pub fn RecordBatchV2(timestamp_ms: int64, value: string) -> string {
     rec += VarintHex(ZigZag(-1));
     rec += ZigZagVarint(val_hex.Len() / 2);
     rec += val_hex;
-    let record: string = VarintHex(rec.Len() / 2) + rec;
+    rec += VarintHex(ZigZag(0)); // headers count
+    let record: string = ZigZagVarint(rec.Len() / 2) + rec; // Kafka record length is zigzag varint
     var after_crc: string = "0000";
     after_crc += "00000000";
     after_crc += IntHexBE(timestamp_ms, 8);
@@ -150,13 +151,13 @@ pub fn FetchRequest(corr_id: int64, client_id: string, topic: string, partition:
     body += IntHexBE(500, 4);
     body += IntHexBE(1, 4);
     body += IntHexBE(65536, 4);
+    body += "00"; // isolation_level = READ_UNCOMMITTED
     body += "00000001";
     body += StringHex(topic);
     body += "00000001";
     body += SignedHexBE(partition, 4);
     body += IntHexBE(offset, 8);
     body += IntHexBE(4096, 4);
-    body += "00";
     return RequestFrame(1, 4, corr_id, client_id, body);
 }
 
