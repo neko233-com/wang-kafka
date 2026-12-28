@@ -1,4 +1,4 @@
-// wang-kafka — Kafka wire codec (frames + record batch v2 + CRC32C). No socket client.
+// Kafka classic wire codec and bounded synchronous TCP client.
 
 import checksum;
 
@@ -169,29 +169,78 @@ pub class ResponseHeader {
     Error: string;
 }
 
+fn ResponseFailure(reason: string) -> ResponseHeader {
+    return new ResponseHeader { Ok: false, CorrelationId: 0, FirstErrorCode: 0, BodyHex: "", Error: reason };
+}
+
+fn IsLowerHex(text: string) -> bool {
+    var data = text.AsBytes();
+    if (data.Len() % 2 != 0) { return false; }
+    var i: int32 = 0;
+    while (i < data.Len()) {
+        var b = data[i];
+        if (!((b >= 48 && b <= 57) || (b >= 97 && b <= 102))) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
 pub fn DecodeResponseHeader(frame_hex: string) -> ResponseHeader {
-    if (frame_hex.Len() < 16) {
-        return new ResponseHeader { Ok: false, CorrelationId: 0, FirstErrorCode: 0, BodyHex: "", Error: "truncated_frame" };
-    }
-    let size: int64 = ReadBE(frame_hex, 0, 4);
-    if (frame_hex.Len() != 8 + size * 2) {
-        return new ResponseHeader { Ok: false, CorrelationId: 0, FirstErrorCode: 0, BodyHex: "", Error: "length_mismatch" };
-    }
-    let corr: int64 = ReadBE(frame_hex, 8, 4);
+    if (frame_hex.Len() < 16) { return ResponseFailure("truncated_frame"); }
+    if (frame_hex.Len() > 33554440) { return ResponseFailure("bad_frame_size"); }
+    if (!IsLowerHex(frame_hex)) { return ResponseFailure("invalid_hex"); }
+    var size: int64 = ReadBE(frame_hex, 0, 4);
+    if (size < 4 || size > 16777216) { return ResponseFailure("bad_frame_size"); }
+    if (frame_hex.Len() != 8 + size * 2) { return ResponseFailure("length_mismatch"); }
+    var corr: int64 = ReadBE(frame_hex, 8, 4);
     var err_code: int64 = 0;
     if (frame_hex.Len() >= 20) { err_code = ReadBE(frame_hex, 16, 2); }
-    let body: string = frame_hex.Substr(16, frame_hex.Len() - 16);
+    var body: string = frame_hex.Substr(16, frame_hex.Len() - 16);
     return new ResponseHeader { Ok: true, CorrelationId: corr, FirstErrorCode: err_code, BodyHex: body, Error: "" };
 }
 
-fn RecvExactHex(h: int64, n: int64) -> string {
-    var out: string = "";
-    while (out.Len() < n * 2) {
-        let part: string = Net.TcpRecvHex(h, (n - out.Len() / 2) as int32);
-        if (part == "") { break; }
-        out += part;
+fn ReadExact(h: int64, data: bytes) -> bool {
+    var offset: int32 = 0;
+    while (offset < data.Len()) {
+        var got = Net.TcpRecvInto(h, data, offset, data.Len()-offset);
+        if (got <= 0) { return false; }
+        offset += got as int32;
     }
-    return out;
+    return true;
+}
+
+fn WriteExact(h: int64, data: bytes) -> bool {
+    var offset: int32 = 0;
+    while (offset < data.Len()) {
+        var sent = Net.TcpSendBytes(h, data.View().Sub(offset, data.Len()));
+        if (sent <= 0) { return false; }
+        offset += sent as int32;
+    }
+    return true;
+}
+
+// Single linear allocation and scan; do not concatenate unbounded recv chunks.
+fn ToHex(data: bytes) -> string {
+    var digits = b"0123456789abcdef";
+    var result = Bytes.New(data.Len()*2);
+    var i: int32 = 0;
+    while (i < data.Len()) {
+        var b = data[i];
+        result[i*2] = digits[(b / 16) as int32];
+        result[i*2+1] = digits[(b % 16) as int32];
+        i += 1;
+    }
+    return result.AsString();
+}
+
+fn ReadSize(data: bytes) -> int64 {
+    var size: int64 = 0;
+    var i: int32 = 0;
+    while (i < 4) {
+        size = size * 256 + data[i];
+        i += 1;
+    }
+    return size;
 }
 
 pub class ProduceResult {
@@ -218,34 +267,40 @@ pub class KafkaClient {
     client_id: string;
     corr: int64;
     connected: bool;
+    response_limit: int32;
 
     pub fn Connect(host: string, port: int64, client_id: string) -> KafkaClient {
         let h: int64 = Net.TcpConnect(host + ":" + ToString(port));
         if (h < 0) { Panic("kafka: connect failed"); }
         Net.SetTimeout(h, 5000);
-        return new KafkaClient { handle: h, host: host, port: port, client_id: client_id, corr: 0, connected: true };
+        return new KafkaClient { handle: h, host: host, port: port, client_id: client_id, corr: 0, connected: true, response_limit: 16777216 };
     }
 
     fn NextCorr() -> int64 {
+        if (self.corr >= 2147483647) { self.corr = 0; }
         self.corr += 1;
         return self.corr;
     }
 
+    fn CloseFailure(reason: string) -> ResponseHeader {
+        self.Close();
+        return ResponseFailure(reason);
+    }
+
     fn Call(req_hex: string) -> ResponseHeader {
-        Net.TcpSendHex(self.handle, req_hex);
-        let size_hex: string = RecvExactHex(self.handle, 4);
-        if (size_hex.Len() < 8) {
-            return new ResponseHeader { Ok: false, CorrelationId: 0, FirstErrorCode: 0, BodyHex: "", Error: "connection_closed" };
-        }
-        let size: int64 = ReadBE(size_hex, 0, 4);
-        if (size < 4) {
-            return new ResponseHeader { Ok: false, CorrelationId: 0, FirstErrorCode: 0, BodyHex: "", Error: "bad_frame_size" };
-        }
-        let body: string = RecvExactHex(self.handle, size);
-        if (body.Len() != size * 2) {
-            return new ResponseHeader { Ok: false, CorrelationId: 0, FirstErrorCode: 0, BodyHex: "", Error: "truncated_frame" };
-        }
-        return DecodeResponseHeader(size_hex + body);
+        if (!self.connected) { return ResponseFailure("connection_closed"); }
+        if (req_hex.Len() < 24 || req_hex.Len() > 33554440 || !IsLowerHex(req_hex)) { return self.CloseFailure("bad_request_frame"); }
+        if (!WriteExact(self.handle, Crypto.HexDecodeBytes(req_hex))) { return self.CloseFailure("send_failed"); }
+        var prefix = Bytes.New(4);
+        if (!ReadExact(self.handle, prefix)) { return self.CloseFailure("connection_closed"); }
+        var size = ReadSize(prefix);
+        if (size < 4 || size > self.response_limit) { return self.CloseFailure("bad_frame_size"); }
+        var data = Bytes.New(size as int32);
+        if (!ReadExact(self.handle, data)) { return self.CloseFailure("truncated_frame"); }
+        var reply = DecodeResponseHeader(ToHex(prefix) + ToHex(data));
+        if (!reply.Ok) { return self.CloseFailure(reply.Error); }
+        if (reply.CorrelationId != self.corr) { return self.CloseFailure("correlation_mismatch"); }
+        return reply;
     }
 
     pub fn ApiVersions() -> ResponseHeader {
@@ -304,6 +359,17 @@ pub class KafkaClient {
 }
 
 pub fn Connect(host: string, port: int64, client_id: string) -> KafkaClient {
-    let c: KafkaClient = new KafkaClient { handle: 0, host: host, port: port, client_id: client_id, corr: 0, connected: false };
+    let c: KafkaClient = new KafkaClient { handle: 0, host: host, port: port, client_id: client_id, corr: 0, connected: false, response_limit: 16777216 };
     return c.Connect(host, port, client_id);
+}
+
+// Transfers ownership of a connected TCP socket to the bounded client.
+// Response size includes the four-byte correlation ID.
+pub fn AdoptSocket(socket: int64, client_id: string, max_response: int32, timeout_ms: int32) -> KafkaClient {
+    if (max_response < 4 || max_response > 16777216 || timeout_ms <= 0) {
+        Net.Close(socket);
+        return new KafkaClient { handle: -1, host: "", port: 0, client_id: client_id, corr: 0, connected: false, response_limit: 0 };
+    }
+    Net.SetTimeout(socket, timeout_ms);
+    return new KafkaClient { handle: socket, host: "", port: 0, client_id: client_id, corr: 0, connected: true, response_limit: max_response };
 }

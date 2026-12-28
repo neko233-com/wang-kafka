@@ -73,3 +73,89 @@ fn response_header_rejects_bad_length() {
     Assert(!h.Ok);
     AssertEq(h.Error, "length_mismatch");
 }
+
+@Test
+fn response_header_rejects_non_hex() {
+    Assert(!kafka.DecodeResponseHeader("000000040000000g").Ok);
+    Assert(!kafka.DecodeResponseHeader("00000004000000010").Ok);
+}
+
+fn ReadRequest(peer: int64, size: int32) -> bytes {
+    var out = Bytes.New(size);
+    var offset: int32 = 0;
+    while (offset < size) {
+        var received = Net.TcpRecvInto(peer, out, offset, size-offset);
+        Assert(received > 0);
+        offset += received as int32;
+    }
+    return out;
+}
+
+@Test
+fn wire_client_correlates_and_reuses_connection() {
+    var listener = Net.TcpListen("127.0.0.1:0");
+    var socket = Net.TcpConnect(Net.LocalAddr(listener));
+    var peer = Net.TcpAccept(listener);
+    Net.SetTimeout(peer, 1500);
+    var client = kafka.AdoptSocket(socket, "wang", 64, 1500);
+    Net.TcpSendHex(peer, "000000080000000100000000");
+    var first = client.ApiVersions();
+    Assert(first.Ok); AssertEq(first.CorrelationId, 1);
+    var request = ReadRequest(peer, 18);
+    AssertEq(request[0], 0); AssertEq(request[3], 14); AssertEq(request[5], 18); AssertEq(request[11], 1);
+    Net.TcpSendHex(peer, "000000080000000200000000");
+    var second = client.ApiVersions();
+    Assert(second.Ok); AssertEq(second.CorrelationId, 2);
+    var request2 = ReadRequest(peer, 18);
+    AssertEq(request2[11], 2);
+    client.Close(); Net.Close(peer); Net.Close(listener);
+}
+@Test
+fn wire_client_rejects_wrong_correlation() {
+    var listener = Net.TcpListen("127.0.0.1:0");
+    var socket = Net.TcpConnect(Net.LocalAddr(listener));
+    var peer = Net.TcpAccept(listener);
+    Net.SetTimeout(peer, 1500);
+    var client = kafka.AdoptSocket(socket, "wang", 64, 1500);
+    Net.TcpSendHex(peer, "000000080000000200000000");
+    var result = client.ApiVersions();
+    Assert(!result.Ok); AssertEq(result.Error, "correlation_mismatch");
+    AssertEq(client.ApiVersions().Error, "connection_closed");
+    Net.Close(peer); Net.Close(listener);
+}
+@Test
+fn wire_client_rejects_oversized_response_before_read() {
+    var listener = Net.TcpListen("127.0.0.1:0");
+    var socket = Net.TcpConnect(Net.LocalAddr(listener));
+    var peer = Net.TcpAccept(listener);
+    Net.SetTimeout(peer, 1500);
+    var client = kafka.AdoptSocket(socket, "wang", 64, 1500);
+    // Prefix only: reject before attempting to receive the claimed body.
+    Net.TcpSendHex(peer, "7fffffff");
+    var result = client.ApiVersions();
+    Assert(!result.Ok); AssertEq(result.Error, "bad_frame_size");
+    AssertEq(client.ApiVersions().Error, "connection_closed");
+    Net.Close(peer); Net.Close(listener);
+}
+
+@Test
+fn wire_client_custom_limit_and_short_frame() {
+    var listener = Net.TcpListen("127.0.0.1:0");
+    var socket = Net.TcpConnect(Net.LocalAddr(listener));
+    var peer = Net.TcpAccept(listener);
+    Net.SetTimeout(peer, 1500);
+    var client = kafka.AdoptSocket(socket, "wang", 8, 1500);
+    Net.TcpSendHex(peer, "000000080000000100000000");
+    Assert(client.ApiVersions().Ok);
+    ReadRequest(peer, 18);
+    Net.TcpSendHex(peer, "00000009");
+    AssertEq(client.ApiVersions().Error, "bad_frame_size");
+    AssertEq(client.ApiVersions().Error, "connection_closed");
+    Net.Close(peer);
+    var socket2 = Net.TcpConnect(Net.LocalAddr(listener));
+    var peer2 = Net.TcpAccept(listener);
+    var client2 = kafka.AdoptSocket(socket2, "wang", 8, 1500);
+    Net.TcpSendHex(peer2, "00000003");
+    AssertEq(client2.ApiVersions().Error, "bad_frame_size");
+    Net.Close(peer2); Net.Close(listener);
+}
