@@ -2,29 +2,59 @@
 
 English | [简体中文](README-CN.md)
 
-Kafka wire codec: big-endian primitives, zigzag varint, CRC32C, framed requests (ApiVersions, Metadata, Produce, Fetch), record batch v2 with single record, and response header decoding. Plus persistent plaintext `KafkaClient` (Connect/ApiVersions/Metadata/Produce/Fetch/Close) without TLS/SASL/consumer groups.
+Kafka classic wire codec and persistent plaintext client in Wang:
+ApiVersions/Metadata v0, Produce v3 and Fetch v4. Explicit single-topic,
+single-partition requests; no TLS/SASL, consumer groups or automatic retries.
+
+## Delivery and consumption
+
+- `Produce` preserves leader acknowledgement (`acks=1`).
+  `ProduceDurable` explicitly requests `acks=-1` (all in-sync replicas).
+  Broker configuration/min.insync.replicas, replication and retention determine
+  actual durability. This is non-idempotent production: never retry a lost
+  acknowledgement automatically, since the write outcome may be unknown.
+- Produce v3 responses must match the requested topic and partition, with a
+  complete response tail; broker errors and invalid offsets are not success.
+- `FetchRecords` parses Fetch v4 for the requested topic/partition and returns
+  error code, high watermark, last stable offset and typed record offsets plus
+  nullable key/value hex bytes. CRC32C, batch size, record varints, nested header
+  lengths and ordering are checked before exposing records.
+- Supports uncompressed, nontransactional magic-v2 batches. Compressed/control/
+  transactional batches, nonempty aborted transaction metadata, partial batches
+  or malformed records fail explicitly; no partially decoded success. Headers
+  and timestamps are validated/skipped but not exposed. Limit 4096 batches and
+  4096 records per response, 4096 headers per record. Produce supports one
+  string value per batch, max 1 MiB.
+- `FetchResult.HasValue` tests exact decoded record value at/after the requested
+  offset (not raw byte substring). Raw `BodyHex` remains available. Empty string
+  input preserves its prior no-search meaning; use `FetchRecords` to distinguish
+  null and empty payload.
 
 ## Bounded transport contract
 
-The synchronous client accepts a single request at a time. `Connect` has a
-16 MiB response-frame cap. `AdoptSocket(socket, clientId, maxResponseBytes,
-timeoutMs)` transfers ownership of an already connected plaintext socket and
-allows a smaller cap (minimum four bytes for correlation ID).
+`Connect` has a 16 MiB response-frame cap.
+`AdoptSocket(socket, clientId, maxResponseBytes, timeoutMs)` transfers
+ownership of a connected plaintext socket and allows a smaller cap (minimum
+four bytes for correlation ID). Full requests and replies use byte windows;
+validate size before allocation. Correlation ID must match the issued request.
+Malformed/oversized/desynchronized frames close the connection. One caller
+at a time. `ResponseHeader.FirstErrorCode` is the first two body bytes for
+older generic callers, not an API-independent Kafka status. Typed operations
+parse their corresponding status fields.
 
-All requests are sent fully using byte windows; incoming frame sizes are
-checked before allocating the body. The response correlation ID must match
-the issued request; malformed frames, EOF, mismatched correlation or excessive
-size close the connection. The client never reads an advertised oversized
-body or reuses the desynchronized socket. Transport traps from the underlying
-Net API are not yet recoverable and absolute operation/connect deadlines are
-not provided. There is no automatic retry, TLS/SASL, or group coordination.
-`FetchResult.HasValue` is still a raw byte substring check, not typed record
-decoding. `ResponseHeader.FirstErrorCode` is the first two body bytes for
-legacy callers, not an API-independent Kafka status.
+Transport traps from underlying Net are not yet recoverable; no absolute
+operation/connect deadlines, retries, reconnect, idempotent producer,
+transaction support, compression, TLS/SASL or group coordination. Broker
+discovery/leader selection and consumer offset storage are application concerns.
 
-Local receipt 2026-12-28, Wang 1.0.9 Apple Silicon:
-`wang test tests --strict -j 1` and
-`wang test tests --strict --native -j 1`: 12/12 each, zero unsupported.
-Local actual TCP peers cover exact request bytes, successive correlations,
-custom and absolute bounds, malformed size and wrong correlation. Live
-Kafka broker, cross-platform, WBC, TLS, and SASL not validated this round.
+## Local receipt (2026-12-28)
+
+Wang 1.0.9 Apple Silicon: `wang test tests --strict -j 1` and
+`wang test tests --strict --native -j 1`: each 17/17, zero unsupported.
+Actual localhost TCP mock verifies exact request bytes, correlation/frame
+bounds, all-ISR ack flag, typed Produce replies, exact Fetch value matching.
+Golden record batch validates CRC and malformed/compressed rejection.
+No live Kafka broker, replicated cluster durability, TLS/SASL, WBC or
+cross-platform verification claimed.
+
+Protocol reference: [Apache Kafka protocol](https://kafka.apache.org/protocol.html).

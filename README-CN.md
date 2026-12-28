@@ -2,14 +2,24 @@
 
 [English](README.md) | 简体中文
 
-Kafka 线协议编解码：大端基础类型、zigzag varint、CRC32C、带帧请求（ApiVersions、Metadata、Produce、Fetch）、单记录 record batch v2 以及响应头解码。另含持久化明文 `KafkaClient`（Connect/ApiVersions/Metadata/Produce/Fetch/Close），不支持 TLS、SASL 或 consumer group。
+纯 Wang 的经典 Kafka wire 与持久明文客户端：ApiVersions/Metadata v0、
+Produce v3、Fetch v4。仅单 topic/partition 请求，不支持 TLS/SASL、
+consumer group 或自动重试。
 
-## 有界传输
+Produce 保留 leader 确认（acks=1）；ProduceDurable 明确请求全部 ISR
+确认（acks=-1），真实持久性仍由 broker 的复制与 min.insync.replicas
+等配置决定。不具备幂等 producer，丢失确认后禁止盲目重试。
+Produce 响应校验 topic、partition、完整尾部及 broker 错误。
+FetchRecords 返回 offset、可空 key/value hex、高水位与 last stable offset，
+校验 CRC32C、record batch 长度、varint、header 长度和 offset 顺序。
+只支持未压缩非事务 magic-v2 记录，控制/事务/压缩/截断批明确拒绝，
+不返回部分成功。Fetch.HasValue 改为按解码后完整 value 精确匹配；
+不再通过原始字节子串推断已消费。空/null 值通过 FetchRecords 区分。
+响应帧 16 MiB，有界完整收发与 correlation 验证，异常帧关闭连接。
 
-`Connect` 的响应帧上限为 16 MiB；`AdoptSocket` 可接管已连接
-TCP socket 并设置更小上限及超时。收到长度前缀后先校验，再分配并完整
-读取响应；校验 correlation ID；损坏、超限或关联错误即关闭连接。
-底层 Net 异常仍可能 trap，不提供绝对截止时间或自动重试。
-Fetch 仍为原始字节包含检查，并非完整 record 解码；不支持 TLS/SASL、
-consumer group。Wang 1.0.9 Apple Silicon 定向 VM / Native 各 12/12
-通过，实际 localhost TCP 模拟验证，不代表真实 broker 或跨平台验收。
+底层 Net I/O 仍可能 trap，无绝对截止时间及断线重试；
+broker leader 发现、offset 持久化、幂等与集群协调待完成。
+2026-12-28 Wang 1.0.9 Apple Silicon VM/native 定向各 17/17 通过，
+无 unsupported。真实 localhost TCP mock 验证 acks=-1 请求、完整 Produce
+响应、Fetch 精确匹配及其他有界边界；未在真实 Kafka broker 或复制集群
+验证持久性，未验证 WBC、TLS/SASL 和跨平台。

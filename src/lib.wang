@@ -133,10 +133,10 @@ pub fn RecordBatchV2(timestamp_ms: int64, value: string) -> string {
     return "0000000000000000" + IntHexBE(after_len.Len() / 2, 4) + after_len;
 }
 
-pub fn ProduceRequest(corr_id: int64, client_id: string, topic: string, partition: int64, timestamp_ms: int64, value: string) -> string {
+fn ProduceRequestWithAck(corr_id: int64, client_id: string, topic: string, partition: int64, timestamp_ms: int64, value: string, durable: bool) -> string {
     let batch: string = RecordBatchV2(timestamp_ms, value);
     var body: string = "ffff";
-    body += "0001";
+    if (durable) { body += "ffff"; } else { body += "0001"; }
     body += IntHexBE(30000, 4);
     body += "00000001";
     body += StringHex(topic);
@@ -146,6 +146,12 @@ pub fn ProduceRequest(corr_id: int64, client_id: string, topic: string, partitio
     return RequestFrame(0, 3, corr_id, client_id, body);
 }
 
+pub fn ProduceRequest(corr_id: int64, client_id: string, topic: string, partition: int64, timestamp_ms: int64, value: string) -> string {
+    return ProduceRequestWithAck(corr_id,client_id,topic,partition,timestamp_ms,value,false);
+}
+pub fn ProduceDurableRequest(corr_id: int64, client_id: string, topic: string, partition: int64, timestamp_ms: int64, value: string) -> string {
+    return ProduceRequestWithAck(corr_id,client_id,topic,partition,timestamp_ms,value,true);
+}
 pub fn FetchRequest(corr_id: int64, client_id: string, topic: string, partition: int64, offset: int64) -> string {
     var body: string = "ffffffff";
     body += IntHexBE(500, 4);
@@ -312,42 +318,43 @@ pub class KafkaClient {
     }
 
     pub fn Produce(topic: string, partition: int64, timestamp_ms: int64, value: string) -> ProduceResult {
-        let reply: ResponseHeader = self.Call(ProduceRequest(self.NextCorr(), self.client_id, topic, partition, timestamp_ms, value));
-        if (!reply.Ok) {
-            return new ProduceResult { Ok: false, ErrorCode: -1, BaseOffset: -1, Error: reply.Error };
-        }
-        let body: string = reply.BodyHex;
-        if (body.Len() < 12) {
-            return new ProduceResult { Ok: false, ErrorCode: -1, BaseOffset: -1, Error: "short_produce_response" };
-        }
-        let topic_count: int64 = ReadBE(body, 0, 4);
-        if (topic_count < 1) {
-            return new ProduceResult { Ok: false, ErrorCode: reply.FirstErrorCode, BaseOffset: -1, Error: "empty_produce_response" };
-        }
-        var pos: int64 = 8;
-        let name_len: int64 = ReadBE(body, pos, 2);
-        pos += 4 + name_len * 2;
-        if (pos + 20 > body.Len()) {
-            return new ProduceResult { Ok: false, ErrorCode: -1, BaseOffset: -1, Error: "short_produce_response" };
-        }
-        let part_count: int64 = ReadBE(body, pos, 4);
-        pos += 8;
-        if (part_count < 1) {
-            return new ProduceResult { Ok: false, ErrorCode: reply.FirstErrorCode, BaseOffset: -1, Error: "no_partition_response" };
-        }
-        let err_code: int64 = ReadBE(body, pos + 8, 2);
-        let base_offset: int64 = ReadBE(body, pos + 12, 8);
-        return new ProduceResult { Ok: err_code == 0, ErrorCode: err_code, BaseOffset: base_offset, Error: "" };
+        return self.ProduceWithAck(topic,partition,timestamp_ms,value,false);
+    }
+    // acks=-1 waits for in-sync replicas as configured by the broker.
+    // Not idempotent: never retries a lost or ambiguous acknowledgement.
+    pub fn ProduceDurable(topic: string, partition: int64, timestamp_ms: int64, value: string) -> ProduceResult {
+        return self.ProduceWithAck(topic,partition,timestamp_ms,value,true);
+    }
+    fn ProduceWithAck(topic: string, partition: int64, timestamp_ms: int64, value: string, durable: bool) -> ProduceResult {
+        if (!ValidProduceArgs(topic,partition,timestamp_ms,value,self.client_id)) { return ProduceFailure("invalid_produce_arguments"); }
+        var reply = self.Call(ProduceRequestWithAck(self.NextCorr(),self.client_id,topic,partition,timestamp_ms,value,durable));
+        if (!reply.Ok) { return ProduceFailure(reply.Error); }
+        var parsed = DecodeProduceV3(reply.BodyHex,topic,partition);
+        if (!parsed.Ok && parsed.Error != "broker_error") { self.Close(); }
+        return parsed;
     }
 
+    pub fn FetchRecords(topic: string, partition: int64, offset: int64) -> FetchRecordsResult {
+        if (!ValidProduceArgs(topic,partition,offset,"",self.client_id)) { return FetchFailure("invalid_fetch_arguments",""); }
+        var reply = self.Call(FetchRequest(self.NextCorr(),self.client_id,topic,partition,offset));
+        if (!reply.Ok) { return FetchFailure(reply.Error,""); }
+        var parsed = DecodeFetchV4(reply.BodyHex,topic,partition);
+        if (!parsed.Ok && parsed.Error != "broker_error" && parsed.Error != "unsupported_record_batch" && parsed.Error != "unsupported_transaction_metadata") { self.Close(); }
+        return parsed;
+    }
     pub fn Fetch(topic: string, partition: int64, offset: int64, expect_value: string) -> FetchResult {
-        let reply: ResponseHeader = self.Call(FetchRequest(self.NextCorr(), self.client_id, topic, partition, offset));
-        if (!reply.Ok) {
-            return new FetchResult { Ok: false, ErrorCode: -1, BodyHex: "", HasValue: false, Error: reply.Error };
+        var parsed = self.FetchRecords(topic,partition,offset);
+        var has = false;
+        if (parsed.Ok && expect_value != "") {
+            var wanted = Crypto.HexEncode(expect_value);
+            var i: int32 = 0;
+            while (i < parsed.Records.Len()) {
+                var record = parsed.Records.Get(i);
+                if (record.ValuePresent && record.Offset >= offset && record.ValueHex == wanted) { has = true; }
+                i += 1;
+            }
         }
-        var has: bool = false;
-        if (expect_value != "") { has = reply.BodyHex.Contains(Crypto.HexEncode(expect_value)); }
-        return new FetchResult { Ok: true, ErrorCode: reply.FirstErrorCode, BodyHex: reply.BodyHex, HasValue: has, Error: "" };
+        return new FetchResult { Ok: parsed.Ok, ErrorCode: parsed.ErrorCode, BodyHex: parsed.BodyHex, HasValue: has, Error: parsed.Error };
     }
 
     pub fn Close() -> void {
@@ -372,4 +379,218 @@ pub fn AdoptSocket(socket: int64, client_id: string, max_response: int32, timeou
     }
     Net.SetTimeout(socket, timeout_ms);
     return new KafkaClient { handle: socket, host: "", port: 0, client_id: client_id, corr: 0, connected: true, response_limit: max_response };
+}
+
+// Bounded classic Kafka response cursor. Signed fields are sign-extended
+// without unsigned 64-bit overflow. No data is indexed after a short read.
+class WireCursor {
+    Data: bytes;
+    Position: int32;
+    Ok: bool;
+}
+fn WireRead(cursor: WireCursor,width: int32,signed: bool) -> int64 {
+    if (!cursor.Ok || width < 1 || width > 8 || width > cursor.Data.Len()-cursor.Position) { cursor.Ok = false; return 0; }
+    var first = cursor.Data[cursor.Position] as int64;
+    var value = first;
+    if (signed && first >= 128) { value -= 256; }
+    cursor.Position += 1;
+    var i: int32 = 1;
+    while (i < width) {
+        value = value*256+cursor.Data[cursor.Position];
+        cursor.Position += 1; i += 1;
+    }
+    return value;
+}
+fn WireTake(cursor: WireCursor,length: int64) -> bytes {
+    if (!cursor.Ok || length < 0 || length > cursor.Data.Len()-cursor.Position) { cursor.Ok = false; return Bytes.New(0); }
+    var out = cursor.Data.Slice(cursor.Position,cursor.Position+length as int32);
+    cursor.Position += length as int32;
+    return out;
+}
+fn SameBytes(a: bytes,b: bytes) -> bool {
+    if (a.Len() != b.Len()) { return false; }
+    var i: int32 = 0;
+    while (i < a.Len()) {
+        if (a[i] != b[i]) { return false; }
+        i += 1;
+    }
+    return true;
+}
+fn ValidProduceArgs(topic: string, partition: int64, timestamp: int64, value: string, clientId: string) -> bool {
+    var topicLength = topic.AsBytes().Len();
+    return topicLength > 0 && topicLength <= 249 && clientId.AsBytes().Len() <= 32767 &&
+        partition >= 0 && partition <= 2147483647 && timestamp >= 0 && value.AsBytes().Len() <= 1048576;
+}
+fn ProduceFailure(reason: string) -> ProduceResult {
+    return new ProduceResult { Ok: false, ErrorCode: -1, BaseOffset: -1, Error: reason };
+}
+// Produce v3, explicitly one requested topic/partition, not just the first
+// returned array member. Validate the entire response including throttle.
+pub fn DecodeProduceV3(bodyHex: string, topic: string, partition: int64) -> ProduceResult {
+    if (bodyHex.Len() > 33554432 || !IsLowerHex(bodyHex)) { return ProduceFailure("invalid_produce_frame"); }
+    var cursor = new WireCursor { Data: Crypto.HexDecodeBytes(bodyHex), Position: 0, Ok: true };
+    if (WireRead(cursor,4,true) != 1) { return ProduceFailure("unexpected_topic_count"); }
+    var name = WireTake(cursor,WireRead(cursor,2,true));
+    if (!cursor.Ok || !SameBytes(name,topic.AsBytes())) { return ProduceFailure("topic_mismatch"); }
+    if (WireRead(cursor,4,true) != 1) { return ProduceFailure("unexpected_partition_count"); }
+    var selected = WireRead(cursor,4,true);
+    if (selected != partition || partition < 0 || partition > 2147483647) { return ProduceFailure("partition_mismatch"); }
+    var errorCode = WireRead(cursor,2,true);
+    var offset = WireRead(cursor,8,true);
+    var logAppend = WireRead(cursor,8,true);
+    var throttle = WireRead(cursor,4,true);
+    if (!cursor.Ok || cursor.Position != cursor.Data.Len() || throttle < 0 || logAppend < -1) { return ProduceFailure("invalid_produce_tail"); }
+    if (errorCode != 0) { return new ProduceResult { Ok: false, ErrorCode: errorCode, BaseOffset: offset, Error: "broker_error" }; }
+    if (offset < 0) { return ProduceFailure("invalid_base_offset"); }
+    return new ProduceResult { Ok: true, ErrorCode: 0, BaseOffset: offset, Error: "" };
+}
+
+pub class Record {
+    Offset: int64;
+    KeyPresent: bool;
+    KeyHex: string;
+    ValuePresent: bool;
+    ValueHex: string;
+}
+pub class FetchRecordsResult {
+    Ok: bool;
+    ErrorCode: int64;
+    HighWatermark: int64;
+    LastStableOffset: int64;
+    Records: List<Record>;
+    BodyHex: string;
+    Error: string;
+}
+fn FetchFailure(reason: string,bodyHex: string) -> FetchRecordsResult {
+    return new FetchRecordsResult { Ok: false, ErrorCode: -1, HighWatermark: -1, LastStableOffset: -1, Records: List.New(), BodyHex: bodyHex, Error: reason };
+}
+// Kafka signed zigzag int32, canonical base-128 form (at most five bytes).
+fn ReadVarInt(cursor: WireCursor) -> int64 {
+    var value: int64 = 0;
+    var scale: int64 = 1;
+    var i: int32 = 0;
+    while (i < 5) {
+        var b = WireRead(cursor,1,false);
+        if (!cursor.Ok || (i == 4 && b > 15)) { cursor.Ok = false; return 0; }
+        value += (b%128)*scale;
+        if (b < 128) {
+            if (i > 0 && b == 0) { cursor.Ok = false; return 0; }
+            if (value%2 == 0) { return value/2; }
+            return -(value/2)-1;
+        }
+        scale *= 128; i += 1;
+    }
+    cursor.Ok = false; return 0;
+}
+fn SkipVarLong(cursor: WireCursor) -> void {
+    var i: int32 = 0;
+    while (i < 10) {
+        var b = WireRead(cursor,1,false);
+        if (!cursor.Ok || (i == 9 && b > 1)) { cursor.Ok = false; return; }
+        if (b < 128) {
+            if (i > 0 && b == 0) { cursor.Ok = false; }
+            return;
+        }
+        i += 1;
+    }
+    cursor.Ok = false;
+}
+class BatchResult {
+    Ok: bool;
+    Error: string;
+}
+fn BatchError(reason: string) -> BatchResult {
+    return new BatchResult { Ok: false, Error: reason };
+}
+fn ReadBatch(recordSet: WireCursor, records: List<Record>) -> BatchResult {
+    var baseOffset = WireRead(recordSet,8,true);
+    var batchLength = WireRead(recordSet,4,true);
+    if (!recordSet.Ok || baseOffset < 0 || batchLength < 49) { return BatchError("invalid_batch_header"); }
+    var data = WireTake(recordSet,batchLength);
+    if (!recordSet.Ok) { return BatchError("truncated_batch"); }
+    var batch = new WireCursor { Data: data, Position: 0, Ok: true };
+    WireRead(batch,4,true); // partition leader epoch
+    var magic = WireRead(batch,1,false);
+    var crc = WireRead(batch,4,false);
+    if (magic != 2) { return BatchError("unsupported_record_batch"); }
+    if (checksum.crc32c(data.Slice(9,data.Len())) != crc) { return BatchError("batch_crc_mismatch"); }
+    var attributes = WireRead(batch,2,true);
+    if (attributes < 0 || attributes%8 != 0 || (attributes/16)%2 != 0 || (attributes/32)%2 != 0 || attributes >= 64) { return BatchError("unsupported_record_batch"); }
+    var lastDelta = WireRead(batch,4,true);
+    WireRead(batch,8,true); WireRead(batch,8,true); // base/max timestamp
+    WireRead(batch,8,true); WireRead(batch,2,true); WireRead(batch,4,true); // producer metadata
+    var count = WireRead(batch,4,true);
+    if (!batch.Ok || lastDelta < 0 || count < 0 || count > 4096-records.Len()) { return BatchError("record_count_limit"); }
+    var i: int64 = 0;
+    var previousDelta: int64 = -1;
+    while (i < count) {
+        var recordLen = ReadVarInt(batch);
+        var recBytes = WireTake(batch,recordLen);
+        if (!batch.Ok || recordLen <= 0) { return BatchError("invalid_record_length"); }
+        var rec = new WireCursor { Data: recBytes, Position: 0, Ok: true };
+        if (WireRead(rec,1,false) != 0) { return BatchError("unsupported_record_batch"); }
+        SkipVarLong(rec);
+        var delta = ReadVarInt(rec);
+        if (!rec.Ok || delta <= previousDelta || delta > lastDelta || baseOffset > 9223372036854775807-delta) { return BatchError("invalid_offset_delta"); }
+        var offset = baseOffset + delta;
+        if (records.Len() > 0 && offset <= records.Get(records.Len()-1).Offset) { return BatchError("nonmonotonic_offset"); }
+        previousDelta = delta;
+        var keyLen = ReadVarInt(rec);
+        var key = Bytes.New(0);
+        if (keyLen >= 0) { key = WireTake(rec,keyLen); } else if (keyLen != -1) { return BatchError("invalid_key_length"); }
+        var valueLen = ReadVarInt(rec);
+        var value = Bytes.New(0);
+        if (valueLen >= 0) { value = WireTake(rec,valueLen); } else if (valueLen != -1) { return BatchError("invalid_value_length"); }
+        var headers = ReadVarInt(rec);
+        if (!rec.Ok || headers < 0 || headers > 4096) { return BatchError("invalid_header_count"); }
+        var h: int64 = 0;
+        while (h < headers) {
+            var headerKeyLength = ReadVarInt(rec);
+            WireTake(rec,headerKeyLength);
+            var headerValueLength = ReadVarInt(rec);
+            if (headerValueLength >= 0) { WireTake(rec,headerValueLength); } else if (headerValueLength != -1) { return BatchError("invalid_header_length"); }
+            if (!rec.Ok) { return BatchError("invalid_record_header"); }
+            h += 1;
+        }
+        if (!rec.Ok || rec.Position != rec.Data.Len()) { return BatchError("invalid_record_tail"); }
+        records.Push(new Record { Offset: offset, KeyPresent: keyLen >= 0, KeyHex: ToHex(key), ValuePresent: valueLen >= 0, ValueHex: ToHex(value) });
+        i += 1;
+    }
+    if (batch.Position != batch.Data.Len()) { return BatchError("invalid_batch_tail"); }
+    return new BatchResult { Ok: true, Error: "" };
+}
+// Fetch v4, one known topic/partition as requested by FetchRequest.
+// Supports uncompressed nontransactional v2 record batches only; a partial
+// or unsupported batch fails explicitly instead of returning partial results.
+pub fn DecodeFetchV4(bodyHex: string,topic: string,partition: int64) -> FetchRecordsResult {
+    if (bodyHex.Len() > 33554432 || !IsLowerHex(bodyHex)) { return FetchFailure("invalid_fetch_frame",bodyHex); }
+    var cursor = new WireCursor { Data: Crypto.HexDecodeBytes(bodyHex), Position: 0, Ok: true };
+    var throttle = WireRead(cursor,4,true);
+    if (throttle < 0 || WireRead(cursor,4,true) != 1) { return FetchFailure("invalid_fetch_topic_count",bodyHex); }
+    var name = WireTake(cursor,WireRead(cursor,2,true));
+    if (!cursor.Ok || !SameBytes(name,topic.AsBytes())) { return FetchFailure("topic_mismatch",bodyHex); }
+    if (WireRead(cursor,4,true) != 1) { return FetchFailure("unexpected_partition_count",bodyHex); }
+    if (WireRead(cursor,4,true) != partition || partition < 0 || partition > 2147483647) { return FetchFailure("partition_mismatch",bodyHex); }
+    var code = WireRead(cursor,2,true);
+    var high = WireRead(cursor,8,true);
+    var stable = WireRead(cursor,8,true);
+    var aborted = WireRead(cursor,4,true);
+    if (!cursor.Ok || high < -1 || stable < -1 || aborted < -1) { return FetchFailure("invalid_fetch_header",bodyHex); }
+    if (aborted > 0) { return FetchFailure("unsupported_transaction_metadata",bodyHex); }
+    var length = WireRead(cursor,4,true);
+    if (length < -1) { return FetchFailure("invalid_record_set_length",bodyHex); }
+    var data = Bytes.New(0);
+    if (length >= 0) { data = WireTake(cursor,length); }
+    if (!cursor.Ok || cursor.Position != cursor.Data.Len()) { return FetchFailure("invalid_fetch_tail",bodyHex); }
+    if (code != 0) { return new FetchRecordsResult { Ok: false, ErrorCode: code, HighWatermark: high, LastStableOffset: stable, Records: List.New(), BodyHex: bodyHex, Error: "broker_error" }; }
+    var set = new WireCursor { Data: data, Position: 0, Ok: true };
+    var records: List<Record> = List.New();
+    var batches: int32 = 0;
+    while (set.Position < data.Len()) {
+        if (batches >= 4096) { return FetchFailure("batch_count_limit",bodyHex); }
+        var batch = ReadBatch(set,records);
+        if (!batch.Ok) { return FetchFailure(batch.Error,bodyHex); }
+        batches += 1;
+    }
+    return new FetchRecordsResult { Ok: true, ErrorCode: 0, HighWatermark: high, LastStableOffset: stable, Records: records, BodyHex: bodyHex, Error: "" };
 }

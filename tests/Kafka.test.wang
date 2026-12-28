@@ -159,3 +159,96 @@ fn wire_client_custom_limit_and_short_frame() {
     AssertEq(client2.ApiVersions().Error, "bad_frame_size");
     Net.Close(peer2); Net.Close(listener);
 }
+
+@Test
+fn ProduceResultChecksIdentityAndTail() {
+    var body = "00000001000174000000010000000200000000000000000007ffffffffffffffff00000003";
+    var ok = kafka.DecodeProduceV3(body,"t",2);
+    Assert(ok.Ok); AssertEq(ok.BaseOffset,7); AssertEq(ok.ErrorCode,0);
+    Assert(!kafka.DecodeProduceV3(body,"wrong",2).Ok);
+    Assert(!kafka.DecodeProduceV3(body,"t",3).Ok);
+    Assert(!kafka.DecodeProduceV3(body.Substr(0,body.Len()-2),"t",2).Ok);
+    Assert(!kafka.DecodeProduceV3(body+"00","t",2).Ok);
+    var rejected = kafka.DecodeProduceV3("0000000100017400000001000000020006ffffffffffffffffffffffffffffffff00000003","t",2);
+    Assert(!rejected.Ok); AssertEq(rejected.ErrorCode,6); AssertEq(rejected.BaseOffset,-1);
+}
+@Test
+fn DurableProduceAllInSyncReplicaAcks() {
+    var frame = kafka.ProduceDurableRequest(1,"w","t",2,1234,"hello");
+    Assert(frame != "");
+    Assert(frame.StartsWith("000000"));
+    // Classic request header (15 bytes), null transaction_id, acks = -1.
+    AssertEq(frame.Substr(34,4),"ffff");
+    Assert(!kafka.DecodeProduceV3("0000000100017400000001000000020000ffffffffffffffffffffffffffffffff00000000","t",2).Ok);
+}
+
+fn Hex32(value: int64) -> string {
+    var out = "";
+    var digits = "0123456789abcdef";
+    var n = value;
+    var i: int32 = 0;
+    while (i < 8) { out = digits.Substr((n%16) as int32,1) + out; n=n/16; i+=1; }
+    return out;
+}
+fn FetchBody(batch: string) -> string {
+    return "00000000000000010001740000000100000002000000000000000000050000000000000005ffffffff" + Hex32(batch.Len()/2) + batch;
+}
+@Test
+fn TypedFetchChecksRecordAndCrc() {
+    var batch = kafka.RecordBatchV2(1234,"message");
+    var body = FetchBody(batch);
+    var result = kafka.DecodeFetchV4(body,"t",2);
+    Assert(result.Ok); AssertEq(result.ErrorCode,0);
+    AssertEq(result.HighWatermark,5);
+    AssertEq(result.Records.Len(),1);
+    var record = result.Records.Get(0);
+    AssertEq(record.Offset,0);
+    Assert(!record.KeyPresent); Assert(record.ValuePresent);
+    AssertEq(record.ValueHex,Crypto.HexEncode("message"));
+    Assert(!kafka.DecodeFetchV4(body,"wrong",2).Ok);
+    Assert(!kafka.DecodeFetchV4(body,"t",3).Ok);
+    Assert(!kafka.DecodeFetchV4(body+"00","t",2).Ok);
+    var corrupt = batch.Substr(0,batch.Len()-2)+"ff";
+    Assert(!kafka.DecodeFetchV4(FetchBody(corrupt),"t",2).Ok);
+    Assert(!kafka.DecodeFetchV4(FetchBody(batch.Substr(0,batch.Len()-2)),"t",2).Ok);
+    var none = kafka.DecodeFetchV4(FetchBody(""),"t",2);
+    Assert(none.Ok); AssertEq(none.Records.Len(),0);
+}
+
+@Test
+fn WireDurableProduceAndTypedFetch() {
+    var listener = Net.TcpListen("127.0.0.1:0");
+    var socket = Net.TcpConnect(Net.LocalAddr(listener));
+    var peer = Net.TcpAccept(listener);
+    Net.SetTimeout(peer,1500);
+    var client = kafka.AdoptSocket(socket,"w",4096,1500);
+    var produce = "00000001000174000000010000000200000000000000000007ffffffffffffffff00000003";
+    Net.TcpSendHex(peer,Hex32(produce.Len()/2+4)+"00000001"+produce);
+    var ack = client.ProduceDurable("t",2,1234,"message");
+    Assert(ack.Ok); AssertEq(ack.BaseOffset,7);
+    var expected = kafka.ProduceDurableRequest(1,"w","t",2,1234,"message");
+    var request = ReadRequest(peer,(expected.Len()/2) as int32);
+    AssertEq(request[17],255); AssertEq(request[18],255);
+
+    var body = FetchBody(kafka.RecordBatchV2(1234,"message"));
+    Net.TcpSendHex(peer,Hex32(body.Len()/2+4)+"00000002"+body);
+    var subset = client.Fetch("t",2,0,"ess");
+    Assert(subset.Ok); Assert(!subset.HasValue);
+    ReadRequest(peer,(kafka.FetchRequest(2,"w","t",2,0).Len()/2) as int32);
+    Net.TcpSendHex(peer,Hex32(body.Len()/2+4)+"00000003"+body);
+    var exact = client.Fetch("t",2,0,"message");
+    Assert(exact.Ok); Assert(exact.HasValue);
+    ReadRequest(peer,(kafka.FetchRequest(3,"w","t",2,0).Len()/2) as int32);
+    client.Close(); Net.Close(peer); Net.Close(listener);
+}
+
+@Test
+fn FetchEmptyValueAndUnsupportedCompression() {
+    var empty = kafka.DecodeFetchV4(FetchBody(kafka.RecordBatchV2(1234,"")),"t",2);
+    Assert(empty.Ok); Assert(empty.Records.Get(0).ValuePresent); AssertEq(empty.Records.Get(0).ValueHex,"");
+    var batch = kafka.RecordBatchV2(1234,"message");
+    var compressedAttrs = "0001" + batch.Substr(46,batch.Len()-46);
+    var updated = batch.Substr(0,34) + Hex32(checksum.crc32c(Crypto.HexDecodeBytes(compressedAttrs))) + compressedAttrs;
+    var rejected = kafka.DecodeFetchV4(FetchBody(updated),"t",2);
+    Assert(!rejected.Ok); AssertEq(rejected.Error,"unsupported_record_batch");
+}
