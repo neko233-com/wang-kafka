@@ -63,3 +63,5 @@ Protocol reference: [Apache Kafka protocol](https://kafka.apache.org/protocol.ht
 2026-12-29: canonical Wang `const` declaration migration. Current Mac arm64
 compiler passed strict VM/native targeted suites 17/17 each. Not a new
 external-service, TLS or Linux acceptance result.
+
+Strict ownership follow-up: wire cursor owns its position/validity and record collector owns the output list. Strict package and consumer checks pass, 17 affected VM/native cases each including typed Fetch/CRC, Produce and local TCP correlation; no real Kafka broker/TLS test.
