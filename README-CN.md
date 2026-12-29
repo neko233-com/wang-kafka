@@ -23,3 +23,6 @@ broker leader 发现、offset 持久化、幂等与集群协调待完成。
 无 unsupported。真实 localhost TCP mock 验证 acks=-1 请求、完整 Produce
 响应、Fetch 精确匹配及其他有界边界；未在真实 Kafka broker 或复制集群
 验证持久性，未验证 WBC、TLS/SASL 和跨平台。
+
+
+2026-12-29：旧声明迁移到 `const`；当前 Mac arm64 编译器严格 VM/native 各 17/17。未重新验证真实服务。

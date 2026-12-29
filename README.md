@@ -58,3 +58,8 @@ No live Kafka broker, replicated cluster durability, TLS/SASL, WBC or
 cross-platform verification claimed.
 
 Protocol reference: [Apache Kafka protocol](https://kafka.apache.org/protocol.html).
+
+
+2026-12-29: canonical Wang `const` declaration migration. Current Mac arm64
+compiler passed strict VM/native targeted suites 17/17 each. Not a new
+external-service, TLS or Linux acceptance result.

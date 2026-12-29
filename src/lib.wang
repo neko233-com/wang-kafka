@@ -3,7 +3,7 @@
 import checksum;
 
 fn HexByte(v: int64) -> string {
-    let digits: string = "0123456789abcdef";
+    const digits: string = "0123456789abcdef";
     return digits.Substr(((v % 256) / 16) as int32, 1) + digits.Substr(((v % 256) % 16) as int32, 1);
 }
 
@@ -44,8 +44,8 @@ fn ReadBE(hex: string, char_pos: int64, width: int64) -> int64 {
     var v: int64 = 0;
     var i: int64 = 0;
     while (i < width) {
-        let hi: int64 = HexVal(hex.Substr((char_pos + i * 2) as int32, 1));
-        let lo: int64 = HexVal(hex.Substr((char_pos + i * 2 + 1) as int32, 1));
+        const hi: int64 = HexVal(hex.Substr((char_pos + i * 2) as int32, 1));
+        const lo: int64 = HexVal(hex.Substr((char_pos + i * 2 + 1) as int32, 1));
         v = v * 256 + hi * 16 + lo;
         i += 1;
     }
@@ -74,7 +74,7 @@ pub fn ZigZagVarint(n: int64) -> string {
 }
 
 pub fn StringHex(s: string) -> string {
-    let hex: string = Crypto.HexEncode(s);
+    const hex: string = Crypto.HexEncode(s);
     return IntHexBE(hex.Len() / 2, 2) + hex;
 }
 
@@ -84,13 +84,13 @@ pub fn NullableStringHex(s: string) -> string {
 }
 
 pub fn BytesHex(s: string) -> string {
-    let hex: string = Crypto.HexEncode(s);
+    const hex: string = Crypto.HexEncode(s);
     return IntHexBE(hex.Len() / 2, 4) + hex;
 }
 
 fn RequestFrame(api_key: int64, version: int64, corr_id: int64, client_id: string, body: string) -> string {
-    let header: string = IntHexBE(api_key, 2) + IntHexBE(version, 2) + SignedHexBE(corr_id, 4) + NullableStringHex(client_id);
-    let payload: string = header + body;
+    const header: string = IntHexBE(api_key, 2) + IntHexBE(version, 2) + SignedHexBE(corr_id, 4) + NullableStringHex(client_id);
+    const payload: string = header + body;
     return IntHexBE(payload.Len() / 2, 4) + payload;
 }
 
@@ -110,7 +110,7 @@ pub fn MetadataRequest(corr_id: int64, client_id: string, topics: List<string>) 
 
 // Record batch v2 with a single record (no key, no headers).
 pub fn RecordBatchV2(timestamp_ms: int64, value: string) -> string {
-    let val_hex: string = Crypto.HexEncode(value);
+    const val_hex: string = Crypto.HexEncode(value);
     var rec: string = "00";
     rec += VarintHex(ZigZag(0));
     rec += VarintHex(ZigZag(0));
@@ -118,7 +118,7 @@ pub fn RecordBatchV2(timestamp_ms: int64, value: string) -> string {
     rec += ZigZagVarint(val_hex.Len() / 2);
     rec += val_hex;
     rec += VarintHex(ZigZag(0)); // headers count
-    let record: string = ZigZagVarint(rec.Len() / 2) + rec; // Kafka record length is zigzag varint
+    const record: string = ZigZagVarint(rec.Len() / 2) + rec; // Kafka record length is zigzag varint
     var after_crc: string = "0000";
     after_crc += "00000000";
     after_crc += IntHexBE(timestamp_ms, 8);
@@ -128,13 +128,13 @@ pub fn RecordBatchV2(timestamp_ms: int64, value: string) -> string {
     after_crc += "ffffffff";
     after_crc += "00000001";
     after_crc += record;
-    let crc: int64 = checksum.crc32c(Crypto.HexDecodeBytes(after_crc));
-    let after_len: string = "ffffffff" + "02" + IntHexBE(crc, 4) + after_crc;
+    const crc: int64 = checksum.crc32c(Crypto.HexDecodeBytes(after_crc));
+    const after_len: string = "ffffffff" + "02" + IntHexBE(crc, 4) + after_crc;
     return "0000000000000000" + IntHexBE(after_len.Len() / 2, 4) + after_len;
 }
 
 fn ProduceRequestWithAck(corr_id: int64, client_id: string, topic: string, partition: int64, timestamp_ms: int64, value: string, durable: bool) -> string {
-    let batch: string = RecordBatchV2(timestamp_ms, value);
+    const batch: string = RecordBatchV2(timestamp_ms, value);
     var body: string = "ffff";
     if (durable) { body += "ffff"; } else { body += "0001"; }
     body += IntHexBE(30000, 4);
@@ -276,7 +276,7 @@ pub class KafkaClient {
     response_limit: int32;
 
     pub fn Connect(host: string, port: int64, client_id: string) -> KafkaClient {
-        let h: int64 = Net.TcpConnect(host + ":" + ToString(port));
+        const h: int64 = Net.TcpConnect(host + ":" + ToString(port));
         if (h < 0) { Panic("kafka: connect failed"); }
         Net.SetTimeout(h, 5000);
         return new KafkaClient { handle: h, host: host, port: port, client_id: client_id, corr: 0, connected: true, response_limit: 16777216 };
@@ -366,7 +366,7 @@ pub class KafkaClient {
 }
 
 pub fn Connect(host: string, port: int64, client_id: string) -> KafkaClient {
-    let c: KafkaClient = new KafkaClient { handle: 0, host: host, port: port, client_id: client_id, corr: 0, connected: false, response_limit: 16777216 };
+    const c: KafkaClient = new KafkaClient { handle: 0, host: host, port: port, client_id: client_id, corr: 0, connected: false, response_limit: 16777216 };
     return c.Connect(host, port, client_id);
 }
 
