@@ -28,3 +28,7 @@ broker leader 发现、offset 持久化、幂等与集群协调待完成。
 2026-12-29：旧声明迁移到 `const`；当前 Mac arm64 编译器严格 VM/native 各 17/17。未重新验证真实服务。
 
 严格所有权修正：线格式游标自身管理位置与有效性，记录收集器拥有输出列表。严格包及调用者检查通过，VM/Native 各 17 项（类型化 Fetch/CRC、Produce、本机 TCP 关联）；未连接真实 Kafka 或 TLS。
+
+## Canonical source / 规范源码
+
+Use dependency key/import alias `Kafka` and exact `src/Lib.wang` entry; Git distribution and historical tags unchanged. Actual strict retirement compiler19f2689062bb with CWANG=0 on Mac: ownership clean and 17/17 local synthetic VM tests. No new live service or native/platform claim.

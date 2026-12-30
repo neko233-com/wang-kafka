@@ -1,4 +1,4 @@
-import "../src/lib.wang" as kafka;
+import "../src/Lib.wang" as Kafka;
 
 fn Port() -> int64 {
     const result = Sys.OsEnv("WANG_KAFKA_PORT");
@@ -60,14 +60,14 @@ fn kafka_real_server_produce_fetch() {
     const port = Port();
     const h: int64 = Net.TcpConnect("127.0.0.1:" + ToString(port));
     Net.SetTimeout(h, 5000);
-    const versions = Call(h, kafka.ApiVersionsRequest(1, "wang"));
-    const vh = kafka.DecodeResponseHeader(versions);
+    const versions = Call(h, Kafka.ApiVersionsRequest(1, "wang"));
+    const vh = Kafka.DecodeResponseHeader(versions);
     if(!(vh.Ok)){ Panic("kafka check: 53"); }
     if(!((vh.CorrelationId) == (1))){ Panic("kafka check: 54"); }
     if(!((vh.FirstErrorCode) == (0))){ Panic("kafka check: 55"); }
     const topic = "wang-it-topic";
-    const meta = Call(h, kafka.MetadataRequest(2, "wang", [topic]));
-    const mh = kafka.DecodeResponseHeader(meta);
+    const meta = Call(h, Kafka.MetadataRequest(2, "wang", [topic]));
+    const mh = Kafka.DecodeResponseHeader(meta);
     if(!(mh.Ok)){ Panic("kafka check: 59"); }
     if(!((mh.CorrelationId) == (2))){ Panic("kafka check: 60"); }
     // Metadata v0 body starts with the brokers array; at least one broker is live.
@@ -80,9 +80,9 @@ fn kafka_real_server_produce_fetch() {
     var last_parts: int64 = -1;
     var attempt: int64 = 0;
     while (attempt < 30 && !produced) {
-        const _ = Call(h, kafka.MetadataRequest(10 + attempt, "wang", [topic]));
-        const prod = Call(h, kafka.ProduceRequest(100 + attempt, "wang", topic, 0, 1700000000000, value));
-        const ph = kafka.DecodeResponseHeader(prod);
+        const _ = Call(h, Kafka.MetadataRequest(10 + attempt, "wang", [topic]));
+        const prod = Call(h, Kafka.ProduceRequest(100 + attempt, "wang", topic, 0, 1700000000000, value));
+        const ph = Kafka.DecodeResponseHeader(prod);
         if(!(ph.Ok)){ Panic("kafka check: 74"); }
         // ProduceResponse v3: topic_count(4), topic string, partition_count(4),
         // partition(4), error_code(2), base_offset(8).
@@ -112,8 +112,8 @@ fn kafka_real_server_produce_fetch() {
     var found: bool = false;
     var fetch_try: int64 = 0;
     while (fetch_try < 20 && !found) {
-        const fetch = Call(h, kafka.FetchRequest(500 + fetch_try, "wang", topic, 0, base_offset));
-        const fh = kafka.DecodeResponseHeader(fetch);
+        const fetch = Call(h, Kafka.FetchRequest(500 + fetch_try, "wang", topic, 0, base_offset));
+        const fh = Kafka.DecodeResponseHeader(fetch);
         if(!(fh.Ok)){ Panic("kafka check: 105"); }
         if (fh.BodyHex.Contains(Crypto.HexEncode(value))) { found = true; }
         fetch_try += 1;
@@ -125,10 +125,10 @@ fn kafka_real_server_produce_fetch() {
 @Test
 fn kafka_client_round_trip() {
     const topic = "wang-it-topic";
-    const client = kafka.Connect("127.0.0.1", Port(), "wang-client");
+    const client = Kafka.Connect("127.0.0.1", Port(), "wang-client");
     const v = client.ApiVersions();
     Assert(v.Ok);
-    var produced = new kafka.ProduceResult { Ok: false, ErrorCode: -99, BaseOffset: -1, Error: "" };
+    var produced = new Kafka.ProduceResult { Ok: false, ErrorCode: -99, BaseOffset: -1, Error: "" };
     var attempt: int64 = 0;
     while (attempt < 20 && !produced.Ok) {
         const _ = client.Metadata([topic]);

@@ -1,6 +1,6 @@
 // Kafka classic wire codec and bounded synchronous TCP client.
 
-import checksum;
+import Checksum;
 
 fn HexByte(v: int64) -> string {
     const digits: string = "0123456789abcdef";
@@ -128,7 +128,7 @@ pub fn RecordBatchV2(timestamp_ms: int64, value: string) -> string {
     after_crc += "ffffffff";
     after_crc += "00000001";
     after_crc += record;
-    const crc: int64 = checksum.crc32c(Crypto.HexDecodeBytes(after_crc));
+    const crc: int64 = Checksum.crc32c(Crypto.HexDecodeBytes(after_crc));
     const after_len: string = "ffffffff" + "02" + IntHexBE(crc, 4) + after_crc;
     return "0000000000000000" + IntHexBE(after_len.Len() / 2, 4) + after_len;
 }
@@ -522,7 +522,7 @@ class RecordCollector {
         var magic = batch.Read(1,false);
         var crc = batch.Read(4,false);
         if (magic != 2) { return BatchError("unsupported_record_batch"); }
-        if (checksum.crc32c(data.Slice(9,data.Len())) != crc) { return BatchError("batch_crc_mismatch"); }
+        if (Checksum.crc32c(data.Slice(9,data.Len())) != crc) { return BatchError("batch_crc_mismatch"); }
         var attributes = batch.Read(2,true);
         if (attributes < 0 || attributes%8 != 0 || (attributes/16)%2 != 0 || (attributes/32)%2 != 0 || attributes >= 64) { return BatchError("unsupported_record_batch"); }
         var lastDelta = batch.Read(4,true);

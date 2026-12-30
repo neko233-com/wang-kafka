@@ -65,3 +65,7 @@ compiler passed strict VM/native targeted suites 17/17 each. Not a new
 external-service, TLS or Linux acceptance result.
 
 Strict ownership follow-up: wire cursor owns its position/validity and record collector owns the output list. Strict package and consumer checks pass, 17 affected VM/native cases each including typed Fetch/CRC, Produce and local TCP correlation; no real Kafka broker/TLS test.
+
+## Canonical source / 规范源码
+
+Use dependency key/import alias `Kafka` and exact `src/Lib.wang` entry; Git distribution and historical tags unchanged. Actual strict retirement compiler19f2689062bb with CWANG=0 on Mac: ownership clean and 17/17 local synthetic VM tests. No new live service or native/platform claim.

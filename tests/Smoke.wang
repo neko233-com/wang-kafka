@@ -1,0 +1,8 @@
+import "../src/Lib.wang" as Kafka;
+
+fn main() {
+    Io.Println(Kafka.ApiVersionsRequest(1, "wang"));
+    const batch: string = Kafka.RecordBatchV2(1234, "hello");
+    Io.Println(batch.Substr(32, 2));
+    Io.Println(Kafka.DecodeResponseHeader("00000014000000000100000000").CorrelationId);
+}
